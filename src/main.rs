@@ -1,16 +1,22 @@
-// Tiny always-on-top CPU / RAM / GPU overlay in the top-left corner.
+// Tiny always-on-top CPU / GPU / RAM overlay (usage + temperatures) in the top-left corner.
 // Click-through, no taskbar button. Exit with Ctrl+Alt+Q.
 #![windows_subsystem = "windows"]
-use std::{cell::RefCell, mem::{size_of, zeroed}, ptr::{null, null_mut}};
-use windows_sys::Win32::{
-    Foundation::*,
-    Graphics::Gdi::*,
-    System::{LibraryLoader::GetModuleHandleW, Performance::*, SystemInformation::*, Threading::GetSystemTimes},
-    UI::{HiDpi::*, Input::KeyboardAndMouse::*, WindowsAndMessaging::*},
+use std::{cell::RefCell, mem::{size_of, size_of_val, transmute, zeroed}, ptr::{null, null_mut}};
+use windows_sys::{
+    Wdk::Graphics::Direct3D::*,
+    Win32::{
+        Foundation::*,
+        Graphics::Gdi::*,
+        System::{LibraryLoader::*, Performance::*, SystemInformation::*, Threading::*},
+        UI::{HiDpi::*, Input::KeyboardAndMouse::*, WindowsAndMessaging::*},
+    },
 };
 
 // Same number PowerShell's Get-Counter gives; Task Manager shows the busiest engine, so it can differ a bit.
 const GPU_COUNTER: &str = r"\GPU Engine(*engtype_3D)\Utilization Percentage";
+// Signed PawnIO module for AMD family 17h-1Ah (Zen..Zen 5), from PawnIO.Modules release 0.2.12 (LGPL-2.1).
+static AMD_MODULE: &[u8] = include_bytes!("../assets/AMDFamily17.bin");
+const THM_TCON_CUR_TMP: u64 = 0x0005_9800; // SMN address of the Zen Tctl temperature register
 
 struct Ui { text: Vec<u16>, font: HFONT, pad: i32 }
 thread_local!(static UI: RefCell<Ui> = RefCell::new(Ui { text: Vec::new(), font: null_mut(), pad: 4 }));
@@ -26,27 +32,128 @@ fn cpu_pct(prev: (u64, u64), cur: (u64, u64)) -> f64 {
     100.0 * (1.0 - cur.0.saturating_sub(prev.0) as f64 / total as f64)
 }
 
+/// Decode THM_TCON_CUR_TMP: bits 31..21 are Tctl in 1/8 °C; bit 19 means the -49 °C range.
+fn tctl(raw: u32) -> f64 {
+    let t = ((raw >> 21) & 0x7FF) as f64 / 8.0;
+    if raw & (1 << 19) != 0 { t - 49.0 } else { t }
+}
+
 unsafe fn cpu_ticks() -> (u64, u64) {
     let (mut idle, mut kernel, mut user) = unsafe { (zeroed(), zeroed(), zeroed()) };
     unsafe { GetSystemTimes(&mut idle, &mut kernel, &mut user) };
     (ft(idle), ft(kernel) + ft(user)) // kernel time already includes idle
 }
 
-unsafe fn gpu_pct(query: PDH_HQUERY, counter: PDH_HCOUNTER) -> f64 {
-    unsafe {
-        PdhCollectQueryData(query);
-        let (mut size, mut count) = (0u32, 0u32);
-        PdhGetFormattedCounterArrayW(counter, PDH_FMT_DOUBLE, &mut size, &mut count, null_mut());
-        let mut buf = vec![0u64; size as usize / 8 + 1]; // u64 for alignment
-        if PdhGetFormattedCounterArrayW(counter, PDH_FMT_DOUBLE, &mut size, &mut count, buf.as_mut_ptr().cast()) != 0 {
-            return 0.0;
+type PawnExec = unsafe extern "system" fn(HANDLE, *const u8, *const u64, usize, *mut u64, usize, *mut usize) -> i32;
+
+/// Ryzen temperature through the PawnIO driver (installed separately, needs admin).
+struct CpuTemp { pawn: HANDLE, exec: PawnExec, pci_lock: HANDLE }
+
+impl CpuTemp {
+    unsafe fn open() -> Option<Self> {
+        unsafe {
+            let dir = std::env::var("ProgramFiles").unwrap_or_else(|_| r"C:\Program Files".into());
+            // Full path + restricted search: we run elevated, so never pick up a DLL from the exe's folder.
+            let lib = LoadLibraryExW(wide(&format!(r"{dir}\PawnIO\PawnIOLib.dll")).as_ptr(), null_mut(),
+                LOAD_LIBRARY_SEARCH_DLL_LOAD_DIR | LOAD_LIBRARY_SEARCH_SYSTEM32);
+            if lib.is_null() { return None; }
+            let open: unsafe extern "system" fn(*mut HANDLE) -> i32 = transmute(GetProcAddress(lib, c"pawnio_open".as_ptr().cast())?);
+            let load: unsafe extern "system" fn(HANDLE, *const u8, usize) -> i32 = transmute(GetProcAddress(lib, c"pawnio_load".as_ptr().cast())?);
+            let exec: PawnExec = transmute(GetProcAddress(lib, c"pawnio_execute".as_ptr().cast())?);
+            let mut pawn = null_mut();
+            // The module refuses non-AMD / non-Zen CPUs at load time, so Intel machines just skip CPU temp.
+            if open(&mut pawn) < 0 || load(pawn, AMD_MODULE.as_ptr(), AMD_MODULE.len()) < 0 { return None; }
+            // Other monitoring tools (HWiNFO, FanControl...) share the SMN index/data ports through this mutex.
+            let pci_lock = CreateMutexW(null(), 0, wide(r"Global\Access_PCI").as_ptr());
+            Some(Self { pawn, exec, pci_lock })
         }
-        std::slice::from_raw_parts(buf.as_ptr() as *const PDH_FMT_COUNTERVALUE_ITEM_W, count as usize)
-            .iter()
-            .filter(|it| it.FmtValue.CStatus <= PDH_CSTATUS_NEW_DATA)
-            .map(|it| it.FmtValue.Anonymous.doubleValue)
-            .sum::<f64>()
-            .min(100.0)
+    }
+
+    unsafe fn read(&self) -> Option<f64> {
+        unsafe {
+            let w = WaitForSingleObject(self.pci_lock, 100);
+            if !self.pci_lock.is_null() && w != WAIT_OBJECT_0 && w != WAIT_ABANDONED { return None; }
+            let (mut out, mut n) = ([0u64], 0usize);
+            let hr = (self.exec)(self.pawn, c"ioctl_read_smn".as_ptr().cast(), [THM_TCON_CUR_TMP].as_ptr(), 1, out.as_mut_ptr(), 1, &mut n);
+            ReleaseMutex(self.pci_lock);
+            (hr >= 0).then(|| tctl(out[0] as u32))
+        }
+    }
+}
+
+struct Sensors {
+    prev: (u64, u64),
+    gpu_load: Option<(PDH_HQUERY, PDH_HCOUNTER)>,
+    adapters: Vec<u32>,
+    cpu_temp: Option<CpuTemp>,
+}
+
+impl Sensors {
+    unsafe fn new() -> Self {
+        unsafe {
+            let (mut q, mut c) = (zeroed(), zeroed());
+            let gpu_load = (PdhOpenQueryW(null(), 0, &mut q) == 0
+                && PdhAddEnglishCounterW(q, wide(GPU_COUNTER).as_ptr(), 0, &mut c) == 0)
+                .then(|| { PdhCollectQueryData(q); (q, c) });
+            // Adapter handles stay open for the life of the process.
+            let mut e = D3DKMT_ENUMADAPTERS2::default();
+            D3DKMTEnumAdapters2(&mut e);
+            let mut list = vec![zeroed::<D3DKMT_ADAPTERINFO>(); e.NumAdapters as usize];
+            e.pAdapters = list.as_mut_ptr();
+            let adapters = if D3DKMTEnumAdapters2(&mut e) == 0 {
+                list[..e.NumAdapters as usize].iter().map(|a| a.hAdapter).collect()
+            } else { Vec::new() };
+            Self { prev: cpu_ticks(), gpu_load, adapters, cpu_temp: CpuTemp::open() }
+        }
+    }
+
+    unsafe fn gpu_pct(&self) -> Option<f64> {
+        let (query, counter) = self.gpu_load?;
+        unsafe {
+            PdhCollectQueryData(query);
+            let (mut size, mut count) = (0u32, 0u32);
+            PdhGetFormattedCounterArrayW(counter, PDH_FMT_DOUBLE, &mut size, &mut count, null_mut());
+            let mut buf = vec![0u64; size as usize / 8 + 1]; // u64 for alignment
+            if PdhGetFormattedCounterArrayW(counter, PDH_FMT_DOUBLE, &mut size, &mut count, buf.as_mut_ptr().cast()) != 0 {
+                return Some(0.0);
+            }
+            Some(std::slice::from_raw_parts(buf.as_ptr() as *const PDH_FMT_COUNTERVALUE_ITEM_W, count as usize)
+                .iter()
+                .filter(|it| it.FmtValue.CStatus <= PDH_CSTATUS_NEW_DATA)
+                .map(|it| it.FmtValue.Anonymous.doubleValue)
+                .sum::<f64>()
+                .min(100.0))
+        }
+    }
+
+    /// Hottest GPU, as Task Manager shows it (driver must be WDDM 2.4+; virtual adapters report 0).
+    unsafe fn gpu_temp(&self) -> Option<f64> {
+        self.adapters.iter().filter_map(|&h| unsafe {
+            let mut p: D3DKMT_ADAPTER_PERFDATA = zeroed();
+            let mut q = D3DKMT_QUERYADAPTERINFO {
+                hAdapter: h,
+                Type: KMTQAITYPE_ADAPTERPERFDATA,
+                pPrivateDriverData: (&raw mut p).cast(),
+                PrivateDriverDataSize: size_of_val(&p) as u32,
+            };
+            (D3DKMTQueryAdapterInfo(&mut q) == 0 && p.Temperature > 0).then(|| p.Temperature as f64 / 10.0) // deci-°C
+        }).reduce(f64::max)
+    }
+
+    unsafe fn text(&mut self) -> String {
+        unsafe {
+            let now = cpu_ticks();
+            let cpu = cpu_pct(self.prev, now);
+            self.prev = now;
+            let temp = |t: Option<f64>| t.map(|t| format!(" {t:.0}°C")).unwrap_or_default();
+            let mut s = format!("CPU {cpu:.0}%{}", temp(self.cpu_temp.as_ref().and_then(|c| c.read())));
+            if let Some(g) = self.gpu_pct() { s += &format!("   GPU {g:.0}%{}", temp(self.gpu_temp())); }
+            let mut m: MEMORYSTATUSEX = zeroed();
+            m.dwLength = size_of::<MEMORYSTATUSEX>() as u32;
+            GlobalMemoryStatusEx(&mut m);
+            let gb = |b: u64| b as f64 / (1u64 << 30) as f64;
+            s + &format!("   RAM {}%  {:.1}/{:.0} GB", m.dwMemoryLoad, gb(m.ullTotalPhys - m.ullAvailPhys), gb(m.ullTotalPhys))
+        }
     }
 }
 
@@ -61,29 +168,17 @@ unsafe fn draw(dc: HDC, ui: &Ui, flags: u32) -> RECT {
     r
 }
 
-unsafe fn update(hwnd: HWND, prev: &mut (u64, u64), gpu: Option<(PDH_HQUERY, PDH_HCOUNTER)>) {
+unsafe fn update(hwnd: HWND, text: String) {
     unsafe {
-        let now = cpu_ticks();
-        let cpu = cpu_pct(*prev, now);
-        *prev = now;
-        let mut m: MEMORYSTATUSEX = zeroed();
-        m.dwLength = size_of::<MEMORYSTATUSEX>() as u32;
-        GlobalMemoryStatusEx(&mut m);
-        let gb = |b: u64| b as f64 / (1u64 << 30) as f64;
-        let mut t = format!(
-            "CPU {cpu:.0}%   RAM {}%  {:.1}/{:.0} GB",
-            m.dwMemoryLoad, gb(m.ullTotalPhys - m.ullAvailPhys), gb(m.ullTotalPhys)
-        );
-        if let Some((q, c)) = gpu { t += &format!("   GPU {:.0}%", gpu_pct(q, c)); }
-
         let (r, pad) = UI.with_borrow_mut(|ui| {
-            ui.text = t.encode_utf16().collect();
+            ui.text = text.encode_utf16().collect();
             let dc = GetDC(hwnd);
             let r = draw(dc, ui, DT_CALCRECT);
             ReleaseDC(hwnd, dc);
             (r, ui.pad)
         });
-        SetWindowPos(hwnd, null_mut(), 0, 0, r.right + pad, r.bottom + pad, SWP_NOMOVE | SWP_NOZORDER | SWP_NOACTIVATE);
+        // Re-assert topmost every tick: a fullscreen game that makes itself topmost would otherwise cover us.
+        SetWindowPos(hwnd, HWND_TOPMOST, 0, 0, r.right + pad, r.bottom + pad, SWP_NOMOVE | SWP_NOACTIVATE);
         InvalidateRect(hwnd, null(), 1);
     }
 }
@@ -131,20 +226,15 @@ fn main() {
             return;
         }
 
-        let (mut q, mut c) = (zeroed(), zeroed());
-        let gpu = (PdhOpenQueryW(null(), 0, &mut q) == 0
-            && PdhAddEnglishCounterW(q, wide(GPU_COUNTER).as_ptr(), 0, &mut c) == 0)
-            .then(|| { PdhCollectQueryData(q); (q, c) });
-
-        let mut prev = cpu_ticks();
-        update(hwnd, &mut prev, gpu);
+        let mut sensors = Sensors::new();
+        update(hwnd, sensors.text());
         ShowWindow(hwnd, SW_SHOWNOACTIVATE);
         SetTimer(hwnd, 1, 1000, None);
 
         let mut msg: MSG = zeroed();
         while GetMessageW(&mut msg, null_mut(), 0, 0) > 0 {
             match msg.message {
-                WM_TIMER => update(hwnd, &mut prev, gpu),
+                WM_TIMER => update(hwnd, sensors.text()),
                 WM_HOTKEY => break,
                 _ => { DispatchMessageW(&msg); }
             }
@@ -157,4 +247,11 @@ fn cpu_pct_math() {
     assert_eq!(cpu_pct((0, 0), (25, 100)), 75.0);
     assert_eq!(cpu_pct((10, 10), (10, 10)), 0.0); // no time passed
     assert_eq!(cpu_pct((0, 0), (100, 100)), 0.0); // fully idle
+}
+
+#[test]
+fn tctl_decode() {
+    assert_eq!(tctl(360 << 21), 45.0); // 45 °C = 360 eighths
+    assert_eq!(tctl(((94 * 8) << 21) | (1 << 19)), 45.0); // range-select bit: 94 - 49
+    assert_eq!(tctl((365 << 21) | 0x1F_FFFF & !(1 << 19)), 45.625); // low bits ignored
 }
