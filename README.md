@@ -24,12 +24,12 @@ CPU 27% 58°C   GPU 9% 48°C   RAM 10.4/16 GB
 | RAM | `GlobalMemoryStatusEx` |
 | GPU % | PDH sayacı `\GPU Engine(*engtype_3D)\Utilization Percentage` |
 | GPU °C | `D3DKMTQueryAdapterInfo` (Task Manager'ın kaynağı, WDDM 2.4+ sürücü) |
-| CPU °C | AMD Zen (Ryzen) Tctl, [PawnIO](https://pawnio.eu) sürücüsü üzerinden |
+| CPU °C | AMD Zen (Ryzen): Tctl. Intel: paket sıcaklığı (TjMax − DTS). İkisi de [PawnIO](https://pawnio.eu) sürücüsü üzerinden |
 
 ## Gereksinimler
 
 - Windows 10/11, x64.
-- CPU sıcaklığı için: AMD Ryzen (Zen 1–5) ve kurulu [PawnIO](https://pawnio.eu) sürücüsü. PawnIO yönetici izni istediği için program yönetici olarak çalışır. PawnIO yoksa ya da işlemci Intel ise CPU sıcaklığı gösterilmez, geri kalanı çalışır.
+- CPU sıcaklığı için: kurulu [PawnIO](https://pawnio.eu) sürücüsü ve AMD Ryzen (Zen 1–5) ya da Intel işlemci. PawnIO yönetici izni istediği için program yönetici olarak çalışır. PawnIO yoksa ya da işlemci Zen öncesi bir AMD ise CPU sıcaklığı gösterilmez, geri kalanı çalışır.
 
 ## Derleme
 
@@ -59,4 +59,4 @@ Unregister-ScheduledTask hwmon -Confirm:$false; Remove-Item "$env:ProgramFiles\h
 
 Kod: [MIT](LICENSE).
 
-`assets/AMDFamily17.bin`, [PawnIO.Modules](https://github.com/namazso/PawnIO.Modules) 0.2.12 sürümünden alınmış imzalı modüldür ve LGPL-2.1 lisanslıdır; bkz. [assets/PawnIO-Modules-LICENSE.txt](assets/PawnIO-Modules-LICENSE.txt).
+`assets/AMDFamily17.bin` ve `assets/IntelMSR.bin`, [PawnIO.Modules](https://github.com/namazso/PawnIO.Modules) 0.2.12 sürümünden alınmış imzalı modüllerdir ve LGPL-2.1 lisanslıdır; bkz. [assets/PawnIO-Modules-LICENSE.txt](assets/PawnIO-Modules-LICENSE.txt).

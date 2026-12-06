@@ -1,7 +1,7 @@
 // Tiny always-on-top CPU / GPU / RAM overlay (usage + temperatures) in the top-left corner.
 // Click-through, no taskbar button. Ctrl+Alt+Home hides/shows it, Ctrl+Alt+End quits.
 #![windows_subsystem = "windows"]
-use std::{cell::RefCell, mem::{size_of, size_of_val, transmute, zeroed}, ptr::{null, null_mut}};
+use std::{arch::x86_64::__cpuid, cell::RefCell, mem::{size_of, size_of_val, transmute, zeroed}, ptr::{null, null_mut}};
 use windows_sys::{
     Wdk::Graphics::Direct3D::*,
     Win32::{
@@ -14,9 +14,13 @@ use windows_sys::{
 
 // Same number PowerShell's Get-Counter gives; Task Manager shows the busiest engine, so it can differ a bit.
 const GPU_COUNTER: &str = r"\GPU Engine(*engtype_3D)\Utilization Percentage";
-// Signed PawnIO module for AMD family 17h-1Ah (Zen..Zen 5), from PawnIO.Modules release 0.2.12 (LGPL-2.1).
-static AMD_MODULE: &[u8] = include_bytes!("../assets/AMDFamily17.bin");
+// Signed PawnIO modules from PawnIO.Modules release 0.2.12 (LGPL-2.1).
+static AMD_MODULE: &[u8] = include_bytes!("../assets/AMDFamily17.bin"); // AMD family 17h-1Ah (Zen..Zen 5)
+static INTEL_MODULE: &[u8] = include_bytes!("../assets/IntelMSR.bin"); // any x64 Intel
 const THM_TCON_CUR_TMP: u64 = 0x0005_9800; // SMN address of the Zen Tctl temperature register
+const IA32_THERM_STATUS: u64 = 0x19C; // Intel core digital thermal sensor
+const MSR_TEMPERATURE_TARGET: u64 = 0x1A2; // Intel TjMax
+const IA32_PACKAGE_THERM_STATUS: u64 = 0x1B1; // Intel package digital thermal sensor
 const HK_TOGGLE: i32 = 1; // Ctrl+Alt+Home: hide / show
 const HK_EXIT: i32 = 2; // Ctrl+Alt+End: quit
 
@@ -40,6 +44,9 @@ fn tctl(raw: u32) -> f64 {
     if raw & (1 << 19) != 0 { t - 49.0 } else { t }
 }
 
+/// Intel thermal status MSRs hold "degrees below TjMax" in bits 22..16.
+fn intel_temp(tj_max: f64, raw: u32) -> f64 { tj_max - ((raw >> 16) & 0x7F) as f64 }
+
 unsafe fn cpu_ticks() -> (u64, u64) {
     let (mut idle, mut kernel, mut user) = unsafe { (zeroed(), zeroed(), zeroed()) };
     unsafe { GetSystemTimes(&mut idle, &mut kernel, &mut user) };
@@ -48,8 +55,13 @@ unsafe fn cpu_ticks() -> (u64, u64) {
 
 type PawnExec = unsafe extern "system" fn(HANDLE, *const u8, *const u64, usize, *mut u64, usize, *mut usize) -> i32;
 
-/// Ryzen temperature through the PawnIO driver (installed separately, needs admin).
-struct CpuTemp { pawn: HANDLE, exec: PawnExec, pci_lock: HANDLE }
+enum Cpu {
+    Amd { pci_lock: HANDLE },
+    Intel { tj_max: f64, msr: u64 },
+}
+
+/// CPU temperature through the PawnIO driver (installed separately, needs admin): AMD Zen or Intel.
+struct CpuTemp { pawn: HANDLE, exec: PawnExec, cpu: Cpu }
 
 impl CpuTemp {
     unsafe fn open() -> Option<Self> {
@@ -62,23 +74,49 @@ impl CpuTemp {
             let open: unsafe extern "system" fn(*mut HANDLE) -> i32 = transmute(GetProcAddress(lib, c"pawnio_open".as_ptr().cast())?);
             let load: unsafe extern "system" fn(HANDLE, *const u8, usize) -> i32 = transmute(GetProcAddress(lib, c"pawnio_load".as_ptr().cast())?);
             let exec: PawnExec = transmute(GetProcAddress(lib, c"pawnio_execute".as_ptr().cast())?);
+            let id = __cpuid(0);
+            let intel = [id.ebx, id.edx, id.ecx].map(u32::to_le_bytes).concat() == b"GenuineIntel";
+            let module = if intel { INTEL_MODULE } else { AMD_MODULE };
             let mut pawn = null_mut();
-            // The module refuses non-AMD / non-Zen CPUs at load time, so Intel machines just skip CPU temp.
-            if open(&mut pawn) < 0 || load(pawn, AMD_MODULE.as_ptr(), AMD_MODULE.len()) < 0 { return None; }
-            // Other monitoring tools (HWiNFO, FanControl...) share the SMN index/data ports through this mutex.
-            let pci_lock = CreateMutexW(null(), 0, wide(r"Global\Access_PCI").as_ptr());
-            Some(Self { pawn, exec, pci_lock })
+            // Each module refuses other vendors (and AMD pre-Zen) at load time; then we just skip CPU temp.
+            if open(&mut pawn) < 0 || load(pawn, module.as_ptr(), module.len()) < 0 { return None; }
+            let mut me = Self { pawn, exec, cpu: Cpu::Amd { pci_lock: null_mut() } };
+            me.cpu = if intel {
+                // TjMax in bits 23..16; some old CPUs leave it 0, 100 °C is Intel's usual value then.
+                let tj = me.call(c"ioctl_read_msr", MSR_TEMPERATURE_TARGET)
+                    .map(|v| ((v >> 16) & 0xFF) as f64).filter(|&t| t > 0.0).unwrap_or(100.0);
+                // Package sensor (CPUID.06H:EAX[6], Sandy Bridge+); else the core sensor of whatever core we land on.
+                let package = __cpuid(6).eax & (1 << 6) != 0;
+                Cpu::Intel { tj_max: tj, msr: if package { IA32_PACKAGE_THERM_STATUS } else { IA32_THERM_STATUS } }
+            } else {
+                // Other monitoring tools (HWiNFO, FanControl...) share the SMN index/data ports through this mutex.
+                Cpu::Amd { pci_lock: CreateMutexW(null(), 0, wide(r"Global\Access_PCI").as_ptr()) }
+            };
+            Some(me)
         }
+    }
+
+    /// One-in, one-out PawnIO call.
+    unsafe fn call(&self, name: &std::ffi::CStr, arg: u64) -> Option<u64> {
+        let (mut out, mut n) = ([0u64], 0usize);
+        let hr = unsafe { (self.exec)(self.pawn, name.as_ptr().cast(), [arg].as_ptr(), 1, out.as_mut_ptr(), 1, &mut n) };
+        (hr >= 0).then_some(out[0])
     }
 
     unsafe fn read(&self) -> Option<f64> {
         unsafe {
-            let w = WaitForSingleObject(self.pci_lock, 100);
-            if !self.pci_lock.is_null() && w != WAIT_OBJECT_0 && w != WAIT_ABANDONED { return None; }
-            let (mut out, mut n) = ([0u64], 0usize);
-            let hr = (self.exec)(self.pawn, c"ioctl_read_smn".as_ptr().cast(), [THM_TCON_CUR_TMP].as_ptr(), 1, out.as_mut_ptr(), 1, &mut n);
-            ReleaseMutex(self.pci_lock);
-            (hr >= 0).then(|| tctl(out[0] as u32))
+            match self.cpu {
+                Cpu::Amd { pci_lock } => {
+                    let w = WaitForSingleObject(pci_lock, 100);
+                    if !pci_lock.is_null() && w != WAIT_OBJECT_0 && w != WAIT_ABANDONED { return None; }
+                    let v = self.call(c"ioctl_read_smn", THM_TCON_CUR_TMP);
+                    ReleaseMutex(pci_lock);
+                    v.map(|v| tctl(v as u32))
+                }
+                Cpu::Intel { tj_max, msr } => self.call(c"ioctl_read_msr", msr)
+                    .filter(|&v| msr != IA32_THERM_STATUS || v & (1 << 31) != 0) // core sensor has a "valid" bit
+                    .map(|v| intel_temp(tj_max, v as u32)),
+            }
         }
     }
 }
@@ -261,4 +299,11 @@ fn tctl_decode() {
     assert_eq!(tctl(360 << 21), 45.0); // 45 °C = 360 eighths
     assert_eq!(tctl(((94 * 8) << 21) | (1 << 19)), 45.0); // range-select bit: 94 - 49
     assert_eq!(tctl((365 << 21) | 0x1F_FFFF & !(1 << 19)), 45.625); // low bits ignored
+}
+
+#[test]
+fn intel_temp_decode() {
+    assert_eq!(intel_temp(100.0, 45 << 16), 55.0); // 45 below TjMax
+    assert_eq!(intel_temp(95.0, (1 << 31) | (30 << 16) | 0xFFFF), 65.0); // valid bit + status bits ignored
+    assert_eq!(intel_temp(100.0, 0x7F << 23), 100.0); // bits above 22 are not part of the readout
 }
