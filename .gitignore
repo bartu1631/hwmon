@@ -1,0 +1,6 @@
+/target
+*.exe
+# local copies of earlier versions; the git tags v1, v2, v3 hold them
+/v1/
+/v2/
+/v3/
