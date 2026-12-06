@@ -1,5 +1,5 @@
 // Tiny always-on-top CPU / GPU / RAM overlay (usage + temperatures) in the top-left corner.
-// Click-through, no taskbar button. Exit with Ctrl+Alt+Q.
+// Click-through, no taskbar button. Ctrl+Alt+Home hides/shows it, Ctrl+Alt+End quits.
 #![windows_subsystem = "windows"]
 use std::{cell::RefCell, mem::{size_of, size_of_val, transmute, zeroed}, ptr::{null, null_mut}};
 use windows_sys::{
@@ -17,6 +17,8 @@ const GPU_COUNTER: &str = r"\GPU Engine(*engtype_3D)\Utilization Percentage";
 // Signed PawnIO module for AMD family 17h-1Ah (Zen..Zen 5), from PawnIO.Modules release 0.2.12 (LGPL-2.1).
 static AMD_MODULE: &[u8] = include_bytes!("../assets/AMDFamily17.bin");
 const THM_TCON_CUR_TMP: u64 = 0x0005_9800; // SMN address of the Zen Tctl temperature register
+const HK_TOGGLE: i32 = 1; // Ctrl+Alt+Home: hide / show
+const HK_EXIT: i32 = 2; // Ctrl+Alt+End: quit
 
 struct Ui { text: Vec<u16>, font: HFONT, pad: i32 }
 thread_local!(static UI: RefCell<Ui> = RefCell::new(Ui { text: Vec::new(), font: null_mut(), pad: 4 }));
@@ -152,7 +154,7 @@ impl Sensors {
             m.dwLength = size_of::<MEMORYSTATUSEX>() as u32;
             GlobalMemoryStatusEx(&mut m);
             let gb = |b: u64| b as f64 / (1u64 << 30) as f64;
-            s + &format!("   RAM {}%  {:.1}/{:.0} GB", m.dwMemoryLoad, gb(m.ullTotalPhys - m.ullAvailPhys), gb(m.ullTotalPhys))
+            s + &format!("   RAM {:.1}/{:.0} GB", gb(m.ullTotalPhys - m.ullAvailPhys), gb(m.ullTotalPhys))
         }
     }
 }
@@ -220,9 +222,11 @@ fn main() {
             null_mut(), null_mut(), hinst, null(),
         );
         SetLayeredWindowAttributes(hwnd, 0, 200, LWA_ALPHA);
-        // The hotkey doubles as a single-instance guard.
-        if RegisterHotKey(hwnd, 1, MOD_CONTROL | MOD_ALT | MOD_NOREPEAT, b'Q' as u32) == 0 {
-            MessageBoxW(null_mut(), wide("Ctrl+Alt+Q alınamadı: hwmon zaten açık olabilir.").as_ptr(), class.as_ptr(), MB_ICONWARNING);
+        // Non-character keys only: Ctrl+Alt+<letter> is AltGr+<letter> (Turkish Q: AltGr+Q = @).
+        // The hotkeys double as a single-instance guard.
+        let mods = MOD_CONTROL | MOD_ALT | MOD_NOREPEAT;
+        if RegisterHotKey(hwnd, HK_TOGGLE, mods, VK_HOME as u32) == 0 || RegisterHotKey(hwnd, HK_EXIT, mods, VK_END as u32) == 0 {
+            MessageBoxW(null_mut(), wide("Ctrl+Alt+Home / Ctrl+Alt+End alınamadı: hwmon zaten açık olabilir.").as_ptr(), class.as_ptr(), MB_ICONWARNING);
             return;
         }
 
@@ -233,9 +237,12 @@ fn main() {
 
         let mut msg: MSG = zeroed();
         while GetMessageW(&mut msg, null_mut(), 0, 0) > 0 {
-            match msg.message {
-                WM_TIMER => update(hwnd, sensors.text()),
-                WM_HOTKEY => break,
+            let visible = IsWindowVisible(hwnd) != 0;
+            match (msg.message, msg.wParam as i32) {
+                (WM_TIMER, _) if visible => update(hwnd, sensors.text()), // no polling while hidden
+                (WM_HOTKEY, HK_EXIT) => break,
+                (WM_HOTKEY, HK_TOGGLE) if visible => { ShowWindow(hwnd, SW_HIDE); }
+                (WM_HOTKEY, HK_TOGGLE) => { update(hwnd, sensors.text()); ShowWindow(hwnd, SW_SHOWNOACTIVATE); }
                 _ => { DispatchMessageW(&msg); }
             }
         }
