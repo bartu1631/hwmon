@@ -28,7 +28,7 @@ CPU 27% 58°C   GPU 9% 48°C   RAM 10.4/16 GB
 
 ## Gereksinimler
 
-- Windows 10/11, x64.
+- Windows 10 (1703 ve üstü) veya 11, x64. Ek bir runtime (Visual C++ Redistributable vb.) gerekmez. Windows 7/8 desteklenmez.
 - CPU sıcaklığı için: kurulu [PawnIO](https://pawnio.eu) sürücüsü ve AMD Ryzen (Zen 1–5) ya da Intel işlemci. PawnIO yönetici izni istediği için program yönetici olarak çalışır. PawnIO yoksa ya da işlemci Zen öncesi bir AMD ise CPU sıcaklığı gösterilmez, geri kalanı çalışır.
 
 ## Derleme
