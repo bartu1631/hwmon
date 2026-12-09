@@ -3,7 +3,7 @@
 Ekranın sol üst köşesinde CPU, GPU ve RAM kullanımını gösteren, ~4 MB RAM harcayan küçük bir Windows overlay'i. Rust ile, doğrudan Win32 API üzerine yazıldı.
 
 ```
-CPU 27% 58°C   GPU 9% 48°C   RAM 10.4/16 GB
+CPU 27% 58°C   GPU 9% 48°C 1450 RPM   RAM 10.4/16 GB
 ```
 
 - Her saniye güncellenir; her zaman üstte durur, tıklamalar içinden geçer, taskbar'da düğmesi yoktur.
@@ -23,7 +23,7 @@ CPU 27% 58°C   GPU 9% 48°C   RAM 10.4/16 GB
 | CPU % | `GetSystemTimes` |
 | RAM | `GlobalMemoryStatusEx` |
 | GPU % | PDH sayacı `\GPU Engine(*engtype_3D)\Utilization Percentage` |
-| GPU °C | `D3DKMTQueryAdapterInfo` (Task Manager'ın kaynağı, WDDM 2.4+ sürücü) |
+| GPU °C, fan RPM | `D3DKMTQueryAdapterInfo` (Task Manager'ın kaynağı, WDDM 2.4+ sürücü). Fan hızını bildirmeyen kartlarda RPM gösterilmez; `0 RPM` fanların durduğu anlamına gelir (düşük sıcaklıkta sıfır RPM modu) |
 | CPU °C | AMD Zen (Ryzen): Tctl. Intel: paket sıcaklığı (TjMax − DTS). İkisi de [PawnIO](https://pawnio.eu) sürücüsü üzerinden |
 
 ## Gereksinimler

@@ -1,7 +1,7 @@
 // Tiny always-on-top CPU / GPU / RAM overlay (usage + temperatures) in the top-left corner.
 // Click-through, no taskbar button. Ctrl+Alt+Home hides/shows it, Ctrl+Alt+End quits.
 #![windows_subsystem = "windows"]
-use std::{arch::x86_64::__cpuid, cell::RefCell, mem::{size_of, size_of_val, transmute, zeroed}, ptr::{null, null_mut}};
+use std::{arch::x86_64::__cpuid, cell::RefCell, mem::{size_of, transmute, zeroed}, ptr::{null, null_mut}};
 use windows_sys::{
     Wdk::Graphics::Direct3D::*,
     Win32::{
@@ -124,8 +124,19 @@ impl CpuTemp {
 struct Sensors {
     prev: (u64, u64),
     gpu_load: Option<(PDH_HQUERY, PDH_HCOUNTER)>,
-    adapters: Vec<u32>,
+    adapters: Vec<(u32, bool)>, // (handle, driver reports fan speed)
     cpu_temp: Option<CpuTemp>,
+}
+
+/// One D3DKMT adapter query into `out`; false if the driver doesn't answer it.
+unsafe fn adapter_info<T>(adapter: u32, ty: KMTQUERYADAPTERINFOTYPE, out: &mut T) -> bool {
+    let mut q = D3DKMT_QUERYADAPTERINFO {
+        hAdapter: adapter,
+        Type: ty,
+        pPrivateDriverData: (out as *mut T).cast(),
+        PrivateDriverDataSize: size_of::<T>() as u32,
+    };
+    unsafe { D3DKMTQueryAdapterInfo(&mut q) == 0 }
 }
 
 impl Sensors {
@@ -141,7 +152,10 @@ impl Sensors {
             let mut list = vec![zeroed::<D3DKMT_ADAPTERINFO>(); e.NumAdapters as usize];
             e.pAdapters = list.as_mut_ptr();
             let adapters = if D3DKMTEnumAdapters2(&mut e) == 0 {
-                list[..e.NumAdapters as usize].iter().map(|a| a.hAdapter).collect()
+                list[..e.NumAdapters as usize].iter().map(|a| {
+                    let mut caps = D3DKMT_ADAPTER_PERFDATACAPS::default();
+                    (a.hAdapter, adapter_info(a.hAdapter, KMTQAITYPE_ADAPTERPERFDATA_CAPS, &mut caps) && caps.MaxFanRPM > 0)
+                }).collect()
             } else { Vec::new() };
             Self { prev: cpu_ticks(), gpu_load, adapters, cpu_temp: CpuTemp::open() }
         }
@@ -166,18 +180,14 @@ impl Sensors {
         }
     }
 
-    /// Hottest GPU, as Task Manager shows it (driver must be WDDM 2.4+; virtual adapters report 0).
-    unsafe fn gpu_temp(&self) -> Option<f64> {
-        self.adapters.iter().filter_map(|&h| unsafe {
+    /// Temperature and fan RPM of the hottest GPU, as Task Manager reads them (WDDM 2.4+ driver;
+    /// virtual adapters report 0 °C). Fan is None when the driver doesn't report it; 0 RPM = fans stopped.
+    unsafe fn gpu_sensors(&self) -> Option<(f64, Option<u32>)> {
+        self.adapters.iter().filter_map(|&(h, has_fan)| unsafe {
             let mut p: D3DKMT_ADAPTER_PERFDATA = zeroed();
-            let mut q = D3DKMT_QUERYADAPTERINFO {
-                hAdapter: h,
-                Type: KMTQAITYPE_ADAPTERPERFDATA,
-                pPrivateDriverData: (&raw mut p).cast(),
-                PrivateDriverDataSize: size_of_val(&p) as u32,
-            };
-            (D3DKMTQueryAdapterInfo(&mut q) == 0 && p.Temperature > 0).then(|| p.Temperature as f64 / 10.0) // deci-°C
-        }).reduce(f64::max)
+            (adapter_info(h, KMTQAITYPE_ADAPTERPERFDATA, &mut p) && p.Temperature > 0)
+                .then(|| (p.Temperature as f64 / 10.0, (has_fan || p.FanRPM > 0).then_some(p.FanRPM))) // deci-°C
+        }).max_by(|a, b| a.0.total_cmp(&b.0))
     }
 
     unsafe fn text(&mut self) -> String {
@@ -187,7 +197,11 @@ impl Sensors {
             self.prev = now;
             let temp = |t: Option<f64>| t.map(|t| format!(" {t:.0}°C")).unwrap_or_default();
             let mut s = format!("CPU {cpu:.0}%{}", temp(self.cpu_temp.as_ref().and_then(|c| c.read())));
-            if let Some(g) = self.gpu_pct() { s += &format!("   GPU {g:.0}%{}", temp(self.gpu_temp())); }
+            if let Some(g) = self.gpu_pct() {
+                let (t, fan) = self.gpu_sensors().unzip();
+                let fan = fan.flatten().map(|rpm| format!(" {rpm} RPM")).unwrap_or_default();
+                s += &format!("   GPU {g:.0}%{}{fan}", temp(t));
+            }
             let mut m: MEMORYSTATUSEX = zeroed();
             m.dwLength = size_of::<MEMORYSTATUSEX>() as u32;
             GlobalMemoryStatusEx(&mut m);
